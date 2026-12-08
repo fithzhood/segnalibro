@@ -358,9 +358,9 @@ function afterViewer(it, res, startUrl) {
   const an = analyze(url);
   const n = an.kw ? an.nums[an.pick].value : null;
   const linkUrl = it.mode === 'tpl' ? fill(it.link, nextOf(it)) : it.link;
+  if (siteLabel(url) === siteLabel(linkUrl)) learnIndex(it, parseLinks(res.links), url);
   if (it.mode !== 'tpl' && siteLabel(url) === siteLabel(linkUrl)) {
     if (url !== it.link) { it.link = url; it.linkEp = n; }
-    learnIndex(it, parseLinks(res.links), url);
     // cerco nella pagina il link all'episodio dopo
     const nx = n != null ? pickNextLink(res.links, url, n) : null;
     if (nx) it.nextLink = { url: nx, ep: n + 1 };

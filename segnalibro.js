@@ -208,8 +208,9 @@ main.addEventListener('click', e => {
     if (native.viewer) {
       e.preventDefault();
       const u = unit(it);
-      native.viewer.open({ url: t.href, title: `${it.title} · ${u.short} ${nextOf(it)}` })
-        .then(res => afterViewer(it, res, t.href))
+      resolveFixed(it, t.href).then(url =>
+        native.viewer.open({ url, title: `${it.title} · ${u.short} ${nextOf(it)}` })
+          .then(res => afterViewer(it, res, url)))
         .catch(() => toast('Il lettore non si è aperto. Riprova, o apri il link da Modifica.'));
       render();
       return;
@@ -250,7 +251,7 @@ const native = (() => {
   const C = window.Capacitor;
   if (!C || !C.isNativePlatform || !C.isNativePlatform()) return {};
   const get = name => (C.Plugins && C.Plugins[name]) || (C.registerPlugin ? C.registerPlugin(name) : null);
-  return { viewer: get('Viewer'), fs: get('Filesystem'), share: get('Share') };
+  return { viewer: get('Viewer'), fs: get('Filesystem'), share: get('Share'), http: get('CapacitorHttp') };
 })();
 
 function siteLabel(url) {
@@ -276,10 +277,13 @@ function overlap(a, b) {
   while (j < a.length - i && j < b.length - i && a[a.length - 1 - j] === b[b.length - 1 - j]) j++;
   return i + j;
 }
-function pickNextLink(raw, cur, n) {
-  let links;
-  try { links = JSON.parse(raw || '[]'); } catch { return null; }
-  if (!Array.isArray(links)) return null;
+function parseLinks(raw) {
+  if (Array.isArray(raw)) return raw;
+  try { const l = JSON.parse(raw || '[]'); return Array.isArray(l) ? l : []; } catch { return []; }
+}
+function pickNextLink(raw, cur, n) { return pickEpisodeLink(parseLinks(raw), cur, n + 1); }
+/* fra i link, quello dell'episodio `want` della stessa serie di `cur` */
+function pickEpisodeLink(links, cur, want) {
   const aCur = analyze(cur);
   if (!aCur.kw) return null;
   const site = siteLabel(cur), stem = stemOf(cur, aCur), base = cur.split('#')[0];
@@ -287,12 +291,57 @@ function pickNextLink(raw, cur, n) {
   for (const l of links) {
     if (!l || typeof l.h !== 'string' || siteLabel(l.h) !== site || l.h.split('#')[0] === base) continue;
     const a = analyze(l.h);
-    if (!a.kw || a.nums[a.pick].value !== n + 1) continue;
+    if (!a.kw || a.nums[a.pick].value !== want) continue;
     const score = overlap(stem, stemOf(l.h, a)) / Math.max(1, stem.length)
       + (/next|successiv|prossim|rel-next/i.test(l.t || '') ? 0.2 : 0);
     if (score > bestScore) { bestScore = score; best = l.h; }
   }
   return bestScore >= 0.6 ? best : null;
+}
+
+/* link fisso rimasto indietro (hai segnato altri capitoli a mano): cerco quello
+   giusto nella pagina con l'elenco. Se non c'è ancora, apro l'elenco. */
+async function resolveFixed(it, href) {
+  if (it.mode === 'tpl' || !it.link) return href;
+  const want = nextOf(it), cur = fixedTarget(it);
+  if (cur.ep == null || cur.ep === want) return href;
+  if (!it.indexUrl || !native.http) return href;
+  try {
+    const r = await Promise.race([
+      native.http.get({ url: it.indexUrl, responseType: 'text', headers: { 'User-Agent': navigator.userAgent.replace(/; wv\)/, ')') } }),
+      new Promise((_, no) => setTimeout(() => no(new Error('tempo')), 8000))]);
+    const html = typeof r.data === 'string' ? r.data : '';
+    const links = [];
+    const re = /<a\s[^>]*?href\s*=\s*["']([^"'#]+)[^"']*["'][^>]*>([\s\S]*?)<\/a>/gi;
+    let m;
+    while ((m = re.exec(html)) && links.length < 3000) {
+      try { links.push({ h: new URL(m[1].replace(/&amp;/g, '&'), it.indexUrl).href, t: m[2].replace(/<[^>]+>/g, ' ').trim().slice(0, 80) }); } catch {}
+    }
+    const hit = pickEpisodeLink(links, cur.url, want);
+    if (hit) { it.nextLink = { url: hit, ep: want }; save(); render(); return hit; }
+  } catch {}
+  toast(`${it.title}: ${unit(it).short.toLowerCase()} ${want} non trovato, apro l'elenco`);
+  return it.indexUrl;
+}
+
+/* pagina con l'elenco di tutti gli episodi/capitoli, presa dai link della pagina */
+const INDEX_TEXT = /view\s*all|all\s*chapters|all\s*episodes|chapter\s*list|episode\s*list|tutti\s*i|elenco|lista\s*(capitoli|episodi)|view\s*details?|dettagli|back\s*to\s*(manga|series|title)/i;
+function learnIndex(it, links, url) {
+  if (it.indexUrl) return;
+  const site = siteLabel(url);
+  const same = links.filter(l => l && typeof l.h === 'string' && siteLabel(l.h) === site && !analyze(l.h).kw);
+  let hit = same.find(l => INDEX_TEXT.test(l.t || ''));
+  if (!hit) {
+    // percorso padre: /title/123-nome/456-ch_7 -> /title/123-nome
+    try {
+      const u = new URL(url), parts = u.pathname.split('/').filter(Boolean);
+      for (let k = parts.length - 1; k >= 1 && !hit; k--) {
+        const parent = u.origin + '/' + parts.slice(0, k).join('/');
+        hit = same.find(l => l.h.replace(/\/$/, '') === parent);
+      }
+    } catch {}
+  }
+  if (hit) it.indexUrl = hit.h.split('#')[0];
 }
 
 /* al ritorno dal lettore: il link fisso segue la pagina dove sei arrivato.
@@ -307,6 +356,7 @@ function afterViewer(it, res, startUrl) {
   const linkUrl = it.mode === 'tpl' ? fill(it.link, nextOf(it)) : it.link;
   if (it.mode !== 'tpl' && siteLabel(url) === siteLabel(linkUrl)) {
     if (url !== it.link) { it.link = url; it.linkEp = n; }
+    learnIndex(it, parseLinks(res.links), url);
     // cerco nella pagina il link all'episodio dopo
     const nx = n != null ? pickNextLink(res.links, url, n) : null;
     if (nx) it.nextLink = { url: nx, ep: n + 1 };
@@ -360,6 +410,7 @@ function openEditor(it) {
   F.released.value = base.released ?? '';
   F.total.value = base.total ?? '';
   F.cover.value = base.cover?.startsWith('data:') ? '' : (base.cover || '');
+  F.indexUrl.value = base.indexUrl || '';
   F.cover.placeholder = base.cover?.startsWith('data:') ? 'Copertina salvata (incolla un link per cambiarla)' : "Link di un'immagine";
   $('#results').hidden = true; $('#results').innerHTML = '';
   // link: per i modelli mostro il link del prossimo episodio
@@ -473,6 +524,8 @@ form.addEventListener('submit', e => {
   else if (an.tpl) { it.link = url; it.mode = 'tpl'; it.linkEp = null; }
   else if (ed.mode === 'tpl' && an.pick >= 0) { it.link = makeTemplate(url, an.nums[an.pick]); it.mode = 'tpl'; it.linkEp = null; }
   else { it.link = url; it.mode = 'fixed'; it.linkEp = an.pick >= 0 ? an.nums[an.pick].value : null; }
+  const idx = F.indexUrl.value.trim();
+  it.indexUrl = /^https?:\/\//i.test(idx) ? idx : null;
   if (it.link !== ed.prevLink) it.nextLink = null; // link cambiato a mano: il "successivo" trovato prima non vale più
   it.touched = Date.now();
   if (ed.isNew) items.push(it); else Object.assign(byId(it.id), it);

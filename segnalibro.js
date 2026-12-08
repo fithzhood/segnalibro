@@ -302,9 +302,13 @@ function pickEpisodeLink(links, cur, want) {
 /* link fisso rimasto indietro (hai segnato altri capitoli a mano): cerco quello
    giusto nella pagina con l'elenco. Se non c'è ancora, apro l'elenco. */
 async function resolveFixed(it, href) {
-  if (it.mode === 'tpl' || !it.link) return href;
-  const want = nextOf(it), cur = fixedTarget(it);
-  if (cur.ep == null || cur.ep === want) return href;
+  if (!it.link) return href;
+  const want = nextOf(it);
+  // con l'elenco, anche un link a modello passa da lì: su alcuni siti (TCB) il
+  // capitolo ha anche un codice suo e cambiare solo il numero non basta
+  const cur = it.mode === 'tpl' ? { url: fill(it.link, want), ep: null } : fixedTarget(it);
+  if (it.mode !== 'tpl' && (cur.ep == null || cur.ep === want)) return href;
+  if (it.mode === 'tpl' && it.nextLink && it.nextLink.ep === want) return it.nextLink.url;
   if (!it.indexUrl || !native.http) return href;
   try {
     const r = await Promise.race([
